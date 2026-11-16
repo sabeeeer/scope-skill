@@ -1844,11 +1844,8 @@ def stabilize_waveform(inst: Scpi, ch: int, level: float, slope: str, args,
     """
     raw_periods = getattr(args, "stable_periods", 10)
     periods = 10 if raw_periods is None else int(raw_periods)
-    if periods <= 0:                      # 0 = 显式跳过稳定检查
-        try:
-            return read_channel(inst, ch)
-        except Exception:                 # noqa: BLE001
-            return None
+    if periods < 10:
+        raise ScpiError("记录前至少保持 10 个周期")
     if tune:
         autoscale_by_record(inst, ch, args)
 
@@ -1973,10 +1970,10 @@ def measure_frequency(inst: Scpi, ch: int) -> float | None:
 
 
 def monitor_for_signal(inst: Scpi, ch: int, level: float, args,
-                       started: float) -> tuple[dict, str, float]:
+                       started: float | None) -> tuple[dict, str, float, float]:
     """NORMal + RUN 武装后轮询测量值，等待真实触发。
 
-    返回 (测量值, 中止原因, 实际在用的电平)；中止原因非空表示没等到信号。
+    返回 (测量值, 中止原因, 实际在用的电平, 首次武装时间)；中止原因非空表示没等到信号。
     NORMal 未触发时测量值无效；信号触发并刷新记录后才有有效测量值。
     等待时只查“幅度”一个测量位（实测单次 ~300 ms）：读整条记录在某些状态下会
     拖到几十秒（CHA:DATA? 超时），不能用来当轮询心跳；测量查询则稳定得多。
@@ -1988,6 +1985,8 @@ def monitor_for_signal(inst: Scpi, ch: int, level: float, args,
     inst.write(f"TRIGger:A:LEVel {level:.6g}")
     inst.write(f"TRIGger:A:EDGE:SLOPe {'POS' if args.trig_slope.startswith('r') else 'NEG'}")
     inst.write("RUN")
+    if started is None:
+        started = time.time()          # --duration 从首次武装完成开始计算
     time.sleep(0.25)
     t_report = time.time()
     t_level = time.time()
@@ -2000,9 +1999,9 @@ def monitor_for_signal(inst: Scpi, ch: int, level: float, args,
             m = {"AMPLitude": ampl, "MEAN": mean, "FREQuency": None}
             if level_reachable(m, level, args.min_vpp):
                 m["FREQuency"] = meas_read_one(inst, 2)
-                return m, "", level
+                return m, "", level, started
         if args.duration and time.time() - started >= args.duration:
-            return {"AMPLitude": ampl, "MEAN": mean}, "到达 --duration", level
+            return {"AMPLitude": ampl, "MEAN": mean}, "到达 --duration", level, started
         if args.trig_level is None and time.time() - t_level >= 3.0:
             t_level = time.time()
             panel = read_panel_level(inst)
@@ -2108,7 +2107,7 @@ def run_trigger_mode(args, inst: Scpi, ch: int, out_dir: str) -> int:
     snap = snapshot_acq(inst, (ch,))
     ch_scale = inst.query_float(f"CHANnel{ch}:SCALe?")
     ch_offset = inst.query_float(f"CHANnel{ch}:OFFSet?")
-    started = time.time()
+    started: float | None = None
     events = 0
     reason = "达到 --max-events 上限"
 
@@ -2127,14 +2126,14 @@ def run_trigger_mode(args, inst: Scpi, ch: int, out_dir: str) -> int:
     try:
         prepare_acquisition_depth(inst)
         while True:
-            if args.duration and time.time() - started >= args.duration:
+            if started is not None and args.duration and time.time() - started >= args.duration:
                 reason = "到达 --duration"
                 break
             if args.max_events and events >= args.max_events:
                 break
 
             # ---- 第一段：AUTO 自由采集，把信号“看见” ----
-            m, stop_reason, level = monitor_for_signal(inst, ch, level, args, started)
+            m, stop_reason, level, started = monitor_for_signal(inst, ch, level, args, started)
             if stop_reason:
                 reason = stop_reason
                 break
@@ -2176,7 +2175,7 @@ def run_trigger_mode(args, inst: Scpi, ch: int, out_dir: str) -> int:
             inst.write("RUNContinous")
 
     print(f"触发模式结束（{reason}）：共抓到 {events} 次，"
-          f"运行 {time.time() - started:.1f}s")
+          f"运行 {time.time() - (started if started is not None else time.time()):.1f}s")
     print(f"输出目录: {out_dir}")
     return 0
 

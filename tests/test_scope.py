@@ -70,6 +70,8 @@ class ScopeStateTests(unittest.TestCase):
             scope.cmd_csv(args, inst)
         with self.assertRaisesRegex(scope.ScpiError, "至少保持 10"):
             scope.cmd_watch(args, inst)
+        with self.assertRaisesRegex(scope.ScpiError, "至少保持 10"):
+            scope.stabilize_waveform(inst, 1, 0.5, "rise", args)
         self.assertEqual(inst.writes, [])
 
     def test_trigger_wait_arms_normal_without_auto_capture(self):
@@ -88,6 +90,32 @@ class ScopeStateTests(unittest.TestCase):
                             inst.writes.index("RUN"))
         finally:
             scope.meas_read_one, scope.time.sleep = old_read, old_sleep
+
+    def test_watch_duration_starts_after_first_arm(self):
+        clock = [0.0]
+
+        class SlowArmInstrument(FakeInstrument):
+            def write(self, command):
+                super().write(command)
+                if command == "RUN":
+                    clock[0] += 4.0
+
+        inst = SlowArmInstrument()
+        args = argparse.Namespace(trig_slope="rise", min_vpp=0.005,
+                                  duration=15.0, trig_level=2.0, interval=0.3)
+        old_read, old_time, old_sleep = (scope.meas_read_one, scope.time.time,
+                                         scope.time.sleep)
+        scope.meas_read_one = lambda _inst, _slot: None
+        scope.time.time = lambda: clock[0]
+        scope.time.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        try:
+            _, reason, _, armed_at = scope.monitor_for_signal(inst, 1, 2.0, args, None)
+            self.assertEqual(reason, "到达 --duration")
+            self.assertEqual(armed_at, 4.0)
+            self.assertGreaterEqual(clock[0], 19.0)
+        finally:
+            scope.meas_read_one, scope.time.time, scope.time.sleep = (
+                old_read, old_time, old_sleep)
 
     def test_reading_frozen_waveform_never_rearms(self):
         inst = FakeInstrument()

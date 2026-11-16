@@ -1,98 +1,23 @@
-# RECOVER.md — scope 恢复指南
+# scope 换机恢复
 
-> 目标：**只要拿到这个仓库，任何电脑、任何 AI 工具都能在 5 分钟内恢复可用。**
+本仓库是技能的维护源。拿到仓库后，先确认 Python 3.10+，再运行：
 
-## 0. 一分钟版
-
-```bash
-git clone https://github.com/sabeeeer/scope-skill.git
+```text
+git clone https://github.com/sabeeeer/scope-skill.git scope-skill
 cd scope-skill
-python scripts/scope.py --help          # 能看到 8 个子命令就说明可用
+python scripts/scope.py --help
+python tests/test_scope.py
 ```
 
-把 `scope/` 目录放进 AI 工具的技能目录即可（CodeBuddy/Claude: `~/.codebuddy/skills/scope`；
-其他工具：按该工具约定放置，或直接当作普通脚本调用）。
+在 Codex 中使用时，把仓库工作树复制到 `~/.codex/skills/scope`（不含 `.git`）；在其他工具中，按其技能目录约定安装，或直接从仓库运行 `scripts/scope.py`。只在本仓库维护源文件，更新后再同步安装副本。
 
-## 1. 依赖
+## 重建仪器连接
 
-| 项 | 要求 | 缺失后果 |
-|----|------|----------|
-| Python | **3.10+** | 无法运行 |
-| 第三方包 | **无**（`matplotlib` 可选） | 没装 matplotlib 时波形图自动降级为内置渲染（无文字标注），CSV/JSON 不受影响 |
-| 网络 | 与示波器同二层网络（直连或同一交换机） | 连不上仪器 |
-| 仪器 | R&S RTB2000 系列（RTB2002 / RTB2004），固件 02.202 实测 | 其他型号命令不同，需自写适配层 |
+1. 在示波器 LAN 页面读当前 IP 与 SCPI 端口，或用 `python scripts/scope.py discover` 列出候选地址。照片和旧文档中的 IP 仅是历史实测值。
+2. 确认电脑网卡与仪器网络可达；直连且仪器为 `169.254.x.x/16` 时，电脑也需同网段地址。
+3. 运行 `python scripts/scope.py --ip <IP> idn`，确认型号与固件。原始 TCP 默认端口 5025；可用全局 `--port` 或 `SCOPE_PORT` 指定。
+4. 首次采集前读 [SKILL.md](SKILL.md) 选择模式。脚本针对 RTB2002/RTB2004 限定型号，实际验证过 RTB2004 固件 02.202；换型号或固件需逐项验证连接、采样和控制命令。触发监视仍有漏检记录，见 [采集与验证](references/acquisition.md)。
 
-安装 matplotlib（可选，仅影响出图美观度）：
+`--ip` 或 `SCOPE_IP` 提供地址；`discover` 只列候选，不会自动选中。波形数据通过 TCP 5025 的 SCPI 原始套接字读取，不需要 pyvisa。`CHANnel<n>:DATA?` 需先冻结采集；脚本的采集子命令会处理。通信超时后先检查网线、仪器地址和端口，再考虑调大 `--query-timeout`。
 
-```bash
-pip install matplotlib
-```
-
-## 2. 找回仪器地址
-
-```bash
-python scripts/scope.py discover --cidr 169.254.0.0/16
-```
-
-或在仪器上 `[Setup] → Interface → LAN` 读 IP。也可以设环境变量避免每次输入：
-
-```powershell
-# PowerShell
-$env:SCOPE_IP = '169.254.101.84'
-```
-
-```bash
-# bash
-export SCOPE_IP=169.254.101.84
-```
-
-## 3. 链路自检（按顺序）
-
-```bash
-python scripts/scope.py --ip <IP> idn                      # 1. 能否通信
-python scripts/scope.py --ip <IP> shot --out ./scope_out   # 2. 截图通道
-python scripts/scope.py --ip <IP> csv  --out ./scope_out   # 3. 波形通道（应产出 csv+png）
-```
-
-三步全通过 = 链路完好。
-
-## 4. 连不上时的排查顺序
-
-| 现象 | 原因 | 处理 |
-|------|------|------|
-| `无法连接 <ip>:5025 -> timed out` | 不在同一网段 / 端口未开 | 用 `discover` 重找；确认网线；仪器 LAN 页 `IP port` 应为 5025 |
-| 第一次连超时、第二次通 | 仪器刚上电或网络刚协商 | 正常现象，脚本已内置 3 次重试 |
-| 能连上但 `CHANnel:DATA?` 一直超时 | 仪器处于 `RUN` 状态 | 必须先 `STOP`；`csv` 子命令已自动处理 |
-| 截图返回不是 PNG | 截屏格式被改成别的 | 脚本会自动设 `HCOPy:LANGuage PNG` 并在结束后还原 |
-| 触发模式一直等不到 `COMP` | 触发电平不在信号范围 / 信号无跳变 | 用 `--trig-level <V>` 手动指定，或改 `--trig-mode auto` |
-| 波形图是空框/无文字 | 没装 matplotlib，走了降级渲染 | 装 matplotlib 即可 |
-
-## 5. 关键事实（换机后最容易忘的）
-
-- 传输是 **SCPI over TCP 5025**（原始套接字），不是 VXI-11，**不需要 pyvisa / NI-VISA**。
-- 波形数据是 **ASCII 逗号分隔、单位伏特**，约 12 字节/点。
-- `ACQuire:POINts?` 是**存储深度**，真实点数看 `CHANnel<n>:DATA:POINts?`。
-- 采集结束脚本会自动还原：时基、水平位置、触发类型/源/沿/模式/电平、运行状态。
-- 完整命令与响应原文见 `references/scpi-rtb2000.md`。
-
-## 6. 仓库结构
-
-```
-scope-skill/
-├── SKILL.md                     # CodeBuddy / Claude 技能定义
-├── AGENTS.md                    # Codex 及通用 AI 工具入口
-├── README.md                    # 人读文档
-├── RECOVER.md                   # 本文件
-├── scope.json                   # 机器可读清单
-├── scripts/scope.py             # 唯一执行入口
-└── references/scpi-rtb2000.md   # SCPI 实测参考
-```
-
-## 7. 回滚 / 版本
-
-本仓库无外部依赖、无构建步骤，任何历史版本都可直接使用：
-
-```bash
-git log --oneline          # 找可用版本
-git checkout <commit> -- scripts/scope.py
-```
+示波器本体、固件、探头、本机网络配置及历史 CSV/PNG 不随仓库恢复，见 [IRREPLACEABLE.md](IRREPLACEABLE.md)。
