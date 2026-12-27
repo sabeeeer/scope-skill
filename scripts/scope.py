@@ -518,8 +518,7 @@ def converge_display(inst: Scpi, ch: int, args, level: float | None,
             # （RUN 下可读、不打断采集），能取到就直接算时基，省掉反复 RUN/STOP。
             freq_now = measure_frequency(inst, ch)
             if freq_now:
-                sp = max(int(getattr(args, "screen_periods", 10) or 0),
-                         int(getattr(args, "stable_periods", 10) or 0) + 2)
+                sp = min(max(int(getattr(args, "screen_periods", 10) or 0), 6), 10)
                 tb = pick_timebase(1.0 / freq_now, sp)
                 inst.write(f"TIMebase:SCALe {tb:.6g}")
                 inst.write("TIMebase:POSition 0")
@@ -1487,8 +1486,8 @@ def tune_from_record(inst: Scpi, ch: int, wave: dict, level: float, args) -> boo
     if freq is None:
         print("  仍未找到可测周期的视图，保留原时基")
         return coarse
-    screen_periods = max(int(getattr(args, "screen_periods", 10) or 0),
-                         int(getattr(args, "stable_periods", 10) or 0) + 2)
+    # 覆盖 6~10 个周期即可；超过 10 个周期会把 50 Hz 这类信号推到 50 ms/div 滚动采集（见 acquisition.md）
+    screen_periods = min(max(int(getattr(args, "screen_periods", 10) or 0), 6), 10)
     tb = pick_timebase(1.0 / freq, screen_periods)
     inst.write(f"TIMebase:SCALe {tb:.6g}")
     inst.write("TIMebase:POSition 0")
@@ -2496,7 +2495,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="连续观察每次数值记录的采集时长（秒），默认 1.0"
                             "（调小会增加 RUN/STOP 次数，仪器更容易掉线）")
     p_csv.add_argument("--screen-periods", type=int, default=10,
-                       help="自动调时基后屏幕显示几个信号周期，默认 10")
+                       help="自动调时基后屏幕显示几个信号周期，默认 10，实际夹在 6~10"
+                            "（超过 10 周期会掉进慢时基滚动采集：50 ms/div 下读回仅约 1 个周期）")
     p_csv.add_argument("--stable-periods", type=at_least_ten_periods, default=10,
                        help="波形稳定保持几个周期才写 CSV/PNG，至少 10（默认 10）")
     p_csv.add_argument("--period-tol", type=float, default=0.02,
