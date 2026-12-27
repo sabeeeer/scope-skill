@@ -113,9 +113,11 @@ CH1: 36408 点  min -21.7104 V  max +21.3377 V  Vpp 43.0481 V  RMS 14.694 V  mea
 
 ## 6. 本次踩过的坑（下次必须避免）
 
+**首选路径（本实例验证）**：示波器 IP 模式设为「自动」(Auto-IP) → 用 LAN 页主机名做 `Resolve-DnsName -Name R-RTB2004-13121` 解析出 `169.254.101.84` → 核对 ARP MAC 与屏幕一致 → `idn`。TUN/代理开着不影响这条路径；不要一上来拿旧 IP/手动 IP 或去查代理。
+
 1. **不得凭记忆里的旧 IP 直接连**：曾拿旧地址 `192.168.0.84`（旧记录）直接 `idn`，两次 `timed out`；地址已随网络配置变化。
 2. **不得把示波器设成电脑自己的 IP**：曾把示波器设成 `192.168.0.4`（与电脑相同），会冲突且 `--ip` 连到自己；同网段必须不同主机号。
-3. **sing-box / v2rayN 的 TUN 假象**：物理网口 `Disconnected` 时，`singbox_tun`（v2rayN 内置 sing-box 内核）会抢走路由并伪造现象：ping 得到 `TTL=64` 的「回复」、TCP 5025「能连上又被关闭」、`idn` 报「连接被仪器关闭」，但 `Get-NetNeighbor` 里该地址是 `00-00-00-00-00-00 Incomplete` —— 根本没到示波器。
+3. **TUN/代理开着不是失败原因（2026-12-27 事实）**：最终连上时 `sing-box.exe`（v2rayN 内置内核）一直在跑、`singbox_tun` 为 Up，Auto-IP 的 `169.254.101.84` 经以太网直连照常成功（ARP MAC 与屏幕一致、ping TTL=255）。所以**不要一失败就归咎 sing-box、更不要先要求用户关 TUN**。只有 ARP 为 `00-00-00-00-00-00 Incomplete` 时说明包没到示波器：优先核对示波器 LAN 页的链接状态 / 改用 Auto-IP + mDNS 主机名解析（本实例主路径），而不是折腾代理。
    **判真标准**：ARP 邻居 `State=Reachable` 且 `LinkLayerAddress == 示波器屏幕 MAC`（`00-90-B8-23-54-64`），且 ping `TTL=255`。
 4. **物理层未通时改 IP/代理都没用**：示波器 LAN 页面显示「链接：否」「状态：线缆未接入」= 网线/网口硬件链路没通；电脑侧对应 `Get-NetAdapter` 的「以太网」`Status=Disconnected`、`MediaConnectionState=Disconnected`、`LinkSpeed=0 bps`。先检查电脑机身 RJ45 口 ↔ 示波器背面 LAN 口的网线。
 5. **虚拟网卡会抢 169.254.0.0/16 路由**：`以太网 5`（Siemens PLCSIM 虚拟网卡）也有 `169.254.0.0/16`；用 `Find-NetRoute` 确认走的是物理「以太网」。
