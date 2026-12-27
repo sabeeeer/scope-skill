@@ -11,7 +11,7 @@
 
 全局参数写在子命令前，例如 `python scripts/scope.py --ip <IP> --query-timeout 12 csv --cooldown 0.7 --mode continuous`。
 
-## FFT 整周期采集（硬门禁，取代旧的 6~10 周期规则）
+## FFT 整周期采集（硬门禁）
 
 提取波形的目的就是 FFT，所以**导出数据必须恰好覆盖整数个基波周期**（50 Hz → 10 个基波周期；60 Hz 同理 → 10 个基波周期；由 `--fft-periods` 指定，默认 10）。非整周期会有频谱泄漏，频谱虚高/拖尾。
 
