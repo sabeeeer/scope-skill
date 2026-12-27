@@ -270,5 +270,27 @@ class ScopeStateTests(unittest.TestCase):
             scope.cmd_shot, scope.cmd_csv = old_shot, old_csv
 
 
+class TargetIpGuardTests(unittest.TestCase):
+    def test_rejects_local_machine_address(self):
+        with self.assertRaisesRegex(scope.ScpiError, "电脑自己的网卡地址"):
+            scope.guard_target_ip("192.168.0.4", local_addrs={"192.168.0.4", "192.168.0.84"})
+
+    def test_rejects_loopback_broadcast_multicast(self):
+        for bad in ("127.0.0.1", "255.255.255.255", "224.0.0.1", "0.0.0.0"):
+            with self.assertRaises(scope.ScpiError):
+                scope.guard_target_ip(bad, local_addrs=set())
+
+    def test_accepts_other_host_in_same_subnet(self):
+        scope.guard_target_ip("192.168.0.84", local_addrs={"192.168.0.4"})
+        scope.guard_target_ip("169.254.101.84", local_addrs={"169.254.10.10"})
+
+    def test_rejects_invalid_ip(self):
+        with self.assertRaises(scope.ScpiError):
+            scope.guard_target_ip("not-an-ip", local_addrs=set())
+
+    def test_local_ipv4_addresses_includes_loopback(self):
+        self.assertIn("127.0.0.1", scope.local_ipv4_addresses())
+
+
 if __name__ == "__main__":
     unittest.main()

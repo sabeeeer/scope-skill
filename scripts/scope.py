@@ -2422,6 +2422,83 @@ def resolve_ip(arg_ip: str | None) -> str:
     return ip
 
 
+def _windows_local_ipv4() -> set[str]:
+    """Windows：用 GetIpAddrTable 枚举本机所有网卡的 IPv4（含 169.254 辅助地址）。"""
+    addrs: set[str] = set()
+    if os.name != "nt":
+        return addrs
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        size = wintypes.DWORD(0)
+        iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False)
+        if not size.value:
+            return addrs
+        buf = ctypes.create_string_buffer(size.value)
+        if iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), False) != 0:
+            return addrs
+        raw = buf.raw
+        count = int.from_bytes(raw[:4], "little")
+        row_size = 24  # MIB_IPADDRROW = 5*DWORD + USHORT + USHORT
+        for i in range(count):
+            base = 4 + i * row_size
+            if base + 4 > len(raw):
+                break
+            addrs.add(socket.inet_ntoa(raw[base:base + 4]))
+    except Exception:
+        pass
+    return addrs
+
+
+def local_ipv4_addresses() -> set[str]:
+    """本机所有 IPv4 地址（用于拦住 --ip 指向电脑自己的情况）。"""
+    addrs: set[str] = {"127.0.0.1"}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addrs.add(info[4][0])
+    except Exception:
+        pass
+    for target in (("8.8.8.8", 80), ("1.1.1.1", 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(target)
+                addrs.add(probe.getsockname()[0])
+        except Exception:
+            pass
+    addrs.update(_windows_local_ipv4())
+    return addrs
+
+
+def guard_target_ip(ip: str, local_addrs: set[str] | None = None) -> None:
+    """硬护栏：拒绝把本机 IP / 环回 / 广播 / 组播地址当作示波器地址。
+
+    2026-12-27 实例：示波器曾被设成电脑自己的 IP（192.168.0.4），--ip 连到了电脑自己。
+    这里在连接前直接拒绝，并打印 SKILL.md 第一步门禁要点，防止任何 AI 跳过门禁。
+    """
+    text = str(ip).strip()
+    hint = (
+        "请按 SKILL.md 第一步强制门禁核对："
+        "① Get-NetAdapter 确认物理网口 Up；② 示波器 IP 必须与本机同网段、不同主机号"
+        "（如本机 192.168.0.4 → 示波器 192.168.0.84）；"
+        "③ Find-NetRoute -RemoteIPAddress <IP> 应走物理网口（非 singbox_tun 等虚拟网卡）；"
+        "④ Get-NetNeighbor 的链路层 MAC 应与示波器屏幕一致且 State=Reachable。"
+    )
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError as exc:
+        raise ScpiError(f"--ip {ip!r} 不是合法 IP 地址，已拒绝连接。{hint}") from exc
+    if addr.version != 4:
+        raise ScpiError(f"--ip {text} 不是 IPv4 地址，已拒绝连接。{hint}")
+    if addr.is_loopback or addr.is_multicast or text in ("0.0.0.0", "255.255.255.255"):
+        raise ScpiError(f"--ip {text} 是本机/环回/广播/组播地址，不是示波器地址，已拒绝连接。{hint}")
+    locals_ = local_ipv4_addresses() if local_addrs is None else {str(a) for a in local_addrs}
+    if text in locals_:
+        raise ScpiError(
+            f"--ip {text} 是电脑自己的网卡地址（不是示波器），已拒绝连接。{hint}")
+
+
 def is_supported_idn(idn: str) -> bool:
     fields = [part.strip() for part in idn.split(",")]
     return (len(fields) >= 2 and fields[0].lower() == "rohde&schwarz"
@@ -2453,7 +2530,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--ip", help="仪器 IP；先用 discover 或仪器 LAN 页面确认")
+    parser.add_argument("--ip", help="仪器 IP；必须是与本机同网段、主机号不同的示波器地址"
+                                     "（本机地址/环回/广播/组播会被硬护栏拒绝）")
     parser.add_argument("--port", type=int, default=int(os.environ.get(ENV_PORT, DEFAULT_PORT)),
                         help=f"SCPI 端口，默认 {DEFAULT_PORT}")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="连接超时秒数")
@@ -2615,6 +2693,7 @@ def main(argv: list[str] | None = None) -> int:
 
     inst = None
     try:
+        guard_target_ip(ip)
         inst = Scpi(ip, args.port, timeout=args.timeout)
         if args.cmd != "scpi":
             idn = inst.query("*IDN?", DEFAULT_TIMEOUT)
