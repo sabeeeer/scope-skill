@@ -292,5 +292,21 @@ class TargetIpGuardTests(unittest.TestCase):
         self.assertIn("127.0.0.1", scope.local_ipv4_addresses())
 
 
+class FftPeriodsRuleTests(unittest.TestCase):
+    def test_fft_periods_default_is_ten(self):
+        parser = scope.build_parser()
+        self.assertEqual(parser.parse_args(["csv"]).fft_periods, 10)
+        self.assertEqual(parser.parse_args(["csv", "--fft-periods", "0"]).fft_periods, 0)
+
+    def test_fft_periods_of_defaults_to_ten_for_zero_or_missing(self):
+        self.assertEqual(scope.fft_periods_of(argparse.Namespace(fft_periods=0)), 10)
+        self.assertEqual(scope.fft_periods_of(argparse.Namespace(fft_periods=8)), 8)
+        self.assertEqual(scope.fft_periods_of(argparse.Namespace()), 10)
+
+    def test_timebase_covers_ten_plus_two_periods_for_50_and_60hz(self):
+        self.assertAlmostEqual(scope.pick_timebase(1.0 / 50.0, 12), 0.02, places=6)
+        self.assertAlmostEqual(scope.pick_timebase(1.0 / 60.0, 12), 0.02, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

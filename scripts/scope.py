@@ -366,6 +366,7 @@ def cmd_shot(args, inst: Scpi) -> int:
 # 屏幕格数：RTB2000 是水平 12 格 / 垂直 8 格；其他机型不同，可用环境变量覆盖
 DIVISIONS = float(os.environ.get("SCOPE_HDIV", "12"))
 VERT_DIVISIONS = float(os.environ.get("SCOPE_VDIV", "8"))
+FFT_PERIODS_DEFAULT = 10   # FFT 整周期硬规则：默认导出恰好 10 个基波周期（50Hz/60Hz 同理），防频谱泄漏
 TIME_LADDER = (200e-9, 500e-9, 1e-6, 2e-6, 5e-6, 10e-6, 20e-6, 50e-6, 100e-6,
                200e-6, 500e-6, 1e-3, 2e-3, 5e-3, 10e-3, 20e-3, 50e-3, 100e-3,
                200e-3, 500e-3, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0,
@@ -518,7 +519,7 @@ def converge_display(inst: Scpi, ch: int, args, level: float | None,
             # （RUN 下可读、不打断采集），能取到就直接算时基，省掉反复 RUN/STOP。
             freq_now = measure_frequency(inst, ch)
             if freq_now:
-                sp = min(max(int(getattr(args, "screen_periods", 10) or 0), 6), 10)
+                sp = fft_periods_of(args) + 2   # 时基覆盖 10+2 个基波周期，留 2 个周期余量供截取 10 个整周期
                 tb = pick_timebase(1.0 / freq_now, sp)
                 inst.write(f"TIMebase:SCALe {tb:.6g}")
                 inst.write("TIMebase:POSition 0")
@@ -623,13 +624,21 @@ def capture_continuous(inst: Scpi, settle: float, verbose: bool = True) -> None:
     prepare_acquisition_depth(inst)
     inst.write("TRIGger:A:MODE AUTO")
     inst.write("RUNContinous")
+    wait = max(0.2, settle)
+    try:
+        tb_now = float(inst.query("TIMebase:SCALe?", DEFAULT_TIMEOUT))
+        # 刷新速度随时基变慢：至少运行 2 个屏幕窗（2*DIVISIONS*时基），保证记录刷新完整再 STOP，
+        # 否则读数不足 10 个基波周期会被迫反复读两遍才改时间尺度（2026-12-27 实测教训）
+        wait = max(wait, min(30.0, tb_now * DIVISIONS * 2.0))
+    except Exception:
+        pass
     if verbose:
         try:
             mode = inst.query("TRIGger:A:MODE?", DEFAULT_TIMEOUT).strip()
         except Exception:
             mode = "?"
-        print(f"连续运行 {max(0.2, settle):g}s（触发方式 {mode}；稳定性检查全程 AUTO）")
-    time.sleep(max(0.2, settle))
+        print(f"连续运行 {wait:g}s（触发方式 {mode}；稳定性检查全程 AUTO）")
+    time.sleep(wait)
     inst.write("STOP")
     time.sleep(COOL_AFTER_STOP)
 
@@ -1118,6 +1127,28 @@ def cmd_csv(args, inst: Scpi) -> int:
                   f"按整窗导出")
         n = len(times)
 
+    # FFT 整周期硬门禁：默认截取 N 个基波整周期（默认 10），否则 FFT 会有频谱泄漏。
+    # --fft-periods 0 可关闭；记录内凑不够 N 个完整周期时直接失败、不写 CSV/PNG。
+    fft_want = 0 if args.periods else int(getattr(args, "fft_periods", FFT_PERIODS_DEFAULT) or 0)
+    if fft_want > 0:
+        vals = cols[0]
+        low = percentile(vals, 0.05)
+        high = percentile(vals, 0.95)
+        rises = edge_indices(vals, low, high)
+        if len(rises) >= fft_want + 1:
+            i0, i1 = rises[0], rises[fft_want]
+            times = times[i0:i1 + 1]
+            cols = [c[i0:i1 + 1] for c in cols]
+            n_periods = fft_want
+            n = len(times)
+            print(f"FFT 整周期截取：{fft_want} 个基波周期，{n} 点，"
+                  f"{(times[-1] - times[0]) * 1e3:.4f} ms（频谱无泄漏）")
+        else:
+            raise ScpiError(
+                f"FFT 整周期硬门禁未通过：记录内只有 {len(rises)} 个上升沿，"
+                f"不足 {fft_want + 1} 个（需要 {fft_want} 个完整基波周期），未写出 CSV/PNG。"
+                "请先按 2~5 个周期粗测频率，再放慢时基/加长记录后重试（细节看周期用 --fft-periods 0）")
+
     header = ["Time (s)"] + [f"CH{w['channel']} (V)" for w in waves]
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1486,8 +1517,8 @@ def tune_from_record(inst: Scpi, ch: int, wave: dict, level: float, args) -> boo
     if freq is None:
         print("  仍未找到可测周期的视图，保留原时基")
         return coarse
-    # 覆盖 6~10 个周期即可；超过 10 个周期会把 50 Hz 这类信号推到 50 ms/div 滚动采集（见 acquisition.md）
-    screen_periods = min(max(int(getattr(args, "screen_periods", 10) or 0), 6), 10)
+    # FFT 整周期硬规则：时基覆盖 10+2 个基波周期（留 2 个周期余量），导出时截取整 10 个基波周期
+    screen_periods = fft_periods_of(args) + 2
     tb = pick_timebase(1.0 / freq, screen_periods)
     inst.write(f"TIMebase:SCALe {tb:.6g}")
     inst.write("TIMebase:POSition 0")
@@ -1521,11 +1552,12 @@ def autoscale_by_record(inst: Scpi, ch: int, args) -> dict | None:
         print(f"  数据定量程：测得 Vpp {ampl:.4g} V → {scale:.4g} V/div，"
               f"offset {mean if mean is not None else 0:.4g} V")
     if freq and freq > 1e-3:
-        tb = pick_timebase(1.0 / freq, args.screen_periods)
+        n_fft = fft_periods_of(args) + 2   # 10+2 个基波周期，留余量截取整 10 个周期
+        tb = pick_timebase(1.0 / freq, n_fft)
         inst.write(f"TIMebase:SCALe {tb:.6g}")
         inst.write("TIMebase:POSition 0")
         print(f"  数据定时基：测得 {freq:.6g} Hz → {tb * 1e6:.4g} µs/div"
-              f"（约 {args.screen_periods} 个周期）")
+              f"（约 {n_fft} 个周期，FFT 整周期按 {fft_periods_of(args)} 个基波周期截取）")
     time.sleep(0.4)
     inst.write("STOP")
     time.sleep(COOL_AFTER_STOP)
@@ -1591,15 +1623,16 @@ def fit_view(inst: Scpi, args, m: dict | None, wave: dict | None = None) -> dict
         m = meas_read(inst)
 
     freq = m.get("FREQuency")
-    if args.screen_periods and freq and freq > 1e-3:
-        tb = pick_timebase(1.0 / freq, args.screen_periods)
+    n_fft = fft_periods_of(args) + 2       # 10+2 个基波周期，留余量截取整 10 个周期
+    if n_fft and freq and freq > 1e-3:
+        tb = pick_timebase(1.0 / freq, n_fft)
         inst.write(f"TIMebase:SCALe {tb:.6g}")
         inst.write("TIMebase:POSition 0")
         time.sleep(0.3)
         actual = float(inst.query("TIMebase:SCALe?", DEFAULT_TIMEOUT))
         info["timebase_s"] = actual
         print(f"  按实测 {freq:.6g} Hz 设时基 {actual * 1e6:.4g} µs/div"
-              f"（窗口 {actual * DIVISIONS * 1e3:.4g} ms ≈ {args.screen_periods} 个周期）")
+              f"（约 {n_fft} 个周期，FFT 整周期按 {fft_periods_of(args)} 个基波周期截取）")
     elif args.timebase:
         actual = apply_timebase(inst, parse_seconds(args.timebase))
         info["timebase_s"] = actual
@@ -1857,6 +1890,11 @@ def stabilize_waveform(inst: Scpi, ch: int, level: float, slope: str, args,
         wait = instrument_settle if prev is None or not prev.get("freq") else \
             max(instrument_settle, min(15.0, max(2.0 / prev["freq"],
                                              periods / prev["freq"] / max_rounds * 1.5)))
+        try:
+            tb_now = float(inst.query("TIMebase:SCALe?", DEFAULT_TIMEOUT))
+            wait = max(wait, min(30.0, tb_now * DIVISIONS * 2.0))
+        except Exception:
+            pass
         if acquisition_mode == "continuous":
             inst.write("TRIGger:A:MODE AUTO")
             inst.write("RUNContinous")
@@ -2499,6 +2537,18 @@ def guard_target_ip(ip: str, local_addrs: set[str] | None = None) -> None:
             f"--ip {text} 是电脑自己的网卡地址（不是示波器），已拒绝连接。{hint}")
 
 
+def fft_periods_of(args) -> int:
+    """FFT 整周期硬规则：导出/时基应覆盖的基波周期数（默认 10；0 视为默认）。"""
+    n = getattr(args, "fft_periods", None)
+    if n is None:
+        n = FFT_PERIODS_DEFAULT
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = FFT_PERIODS_DEFAULT
+    return n if n > 0 else FFT_PERIODS_DEFAULT
+
+
 def is_supported_idn(idn: str) -> bool:
     fields = [part.strip() for part in idn.split(",")]
     return (len(fields) >= 2 and fields[0].lower() == "rohde&schwarz"
@@ -2573,8 +2623,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="连续观察每次数值记录的采集时长（秒），默认 1.0"
                             "（调小会增加 RUN/STOP 次数，仪器更容易掉线）")
     p_csv.add_argument("--screen-periods", type=int, default=10,
-                       help="自动调时基后屏幕显示几个信号周期，默认 10，实际夹在 6~10"
-                            "（超过 10 周期会掉进慢时基滚动采集：50 ms/div 下读回仅约 1 个周期）")
+                       help="兼容旧参数；自动时基统一按 --fft-periods（FFT 整周期）选取，默认 10")
+    p_csv.add_argument("--fft-periods", type=int, default=FFT_PERIODS_DEFAULT,
+                       help="FFT 整周期硬规则：导出时按上升沿截取 N 个基波整周期（默认 10，"
+                            "50 Hz/60 Hz 都按 10 个基波周期，避免频谱泄漏）；"
+                            "0=不截取（看单周期/边沿细节时才用）。记录内周期不足时直接失败不写文件")
     p_csv.add_argument("--stable-periods", type=at_least_ten_periods, default=10,
                        help="波形稳定保持几个周期才写 CSV/PNG，至少 10（默认 10）")
     p_csv.add_argument("--period-tol", type=float, default=0.02,
